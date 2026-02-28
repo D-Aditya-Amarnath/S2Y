@@ -1,0 +1,15 @@
+/.spotify_cache_aa911mdccxxix_at_gmail_com
+/.spotify_cache_diagnostic
+/__pycache__
+/accounts.json
+/api_usage.json
+/config.json
+/diagonise_playlist.py
+/spotify_credentials.json
+/sync.db
+/test_403.py
+/test_spotify_access.py
+/youtube_client_secret.json
+/youtube_token.pickle
+/youtube_token_adityamarnath_at_gmail_com.pickle
+/youtube_token_youtube_user.pickle
