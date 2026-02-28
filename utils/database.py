@@ -179,6 +179,22 @@ class Database:
         if row:
             return dict(row)
         return None
+
+    def get_track_match(self, track_name: str, artist_name: str) -> Optional[dict]:
+        """Check if we already matched this track recently"""
+        cursor = self.conn.cursor()
+        cursor.execute('''
+            SELECT selected_video_id, confidence, status
+            FROM track_matches
+            WHERE track_name = ? AND artist_name = ? AND status = 'matched'
+            ORDER BY confidence DESC
+            LIMIT 1
+        ''', (track_name, artist_name))
+        row = cursor.fetchone()
+        if row:
+            return dict(row)
+        return None
+
     
     def save_track_match(self, transfer_id: int, track_name: str,
                         artist_name: str, video_id: str,

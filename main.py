@@ -494,6 +494,19 @@ class PlaylistSyncCLI:
                 
                 for batch in batches:
                     for track in batch:
+                        cached_match = None
+                        if hasattr(self.db, 'get_track_match'):
+                            cached_match = self.db.get_track_match(track['name'], track['artist'])
+                        
+                        if cached_match:
+                            matched_tracks.append({
+                                'track': track,
+                                'video_id': cached_match['selected_video_id'],
+                                'confidence': cached_match['confidence']
+                            })
+                            progress.update(task, advance=1)
+                            continue
+                            
                         # Search YouTube
                         matches = self.search_youtube_track(track['name'], track['artist'])
                         
@@ -559,64 +572,102 @@ class PlaylistSyncCLI:
             
             # YouTube Playlist Creation
             if matched_tracks and self.youtube:
-                self.console.print(f"\n[cyan]Creating YouTube playlist: '{resolved_playlist_name}'...[/cyan]")
+                self.console.print(f"\n[cyan]Checking for existing YouTube playlist '{resolved_playlist_name}'...[/cyan]")
                 
                 try:
-                    self.api_tracker.track_request('youtube', 'create_playlist', cost=50)
-                    playlist_response = self.youtube.playlists().insert(
-                        part='snippet,status',
-                        body={
-                            'snippet': {
-                                'title': resolved_playlist_name,
-                                'description': 'Created by S2Y CLI'
-                            },
-                            'status': {
-                                'privacyStatus': 'private'
-                            }
-                        }
-                    ).execute()
+                    # Check for existing playlist
+                    existing_playlist_id = None
+                    existing_videos = set()
                     
-                    yt_playlist_id = playlist_response['id']
-                    self.console.print(f"[green]✓ Created playlist! Adding {len(matched_tracks)} tracks...[/green]")
+                    playlists_req = self.youtube.playlists().list(
+                        part='snippet',
+                        mine=True,
+                        maxResults=50
+                    )
+                    playlists_resp = playlists_req.execute()
                     
-                    with Progress() as upload_progress:
-                        upload_task = upload_progress.add_task("[cyan]Adding to YouTube...", total=len(matched_tracks))
+                    for pl in playlists_resp.get('items', []):
+                        if pl['snippet']['title'] == resolved_playlist_name:
+                            existing_playlist_id = pl['id']
+                            break
+                    
+                    if existing_playlist_id:
+                        yt_playlist_id = existing_playlist_id
+                        self.console.print(f"[yellow]✓ Found existing playlist! Fetching contents to avoid duplicates...[/yellow]")
                         
-                        for match in matched_tracks:
-                            try:
-                                self.api_tracker.track_request('youtube', 'add_to_playlist', cost=50)
-                                self.youtube.playlistItems().insert(
-                                    part='snippet',
-                                    body={
-                                        'snippet': {
-                                            'playlistId': yt_playlist_id,
-                                            'resourceId': {
-                                                'kind': 'youtube#video',
-                                                'videoId': match['video_id']
+                        # Fetch existing items
+                        pl_items_req = self.youtube.playlistItems().list(
+                            part='snippet',
+                            playlistId=yt_playlist_id,
+                            maxResults=50
+                        )
+                        while pl_items_req:
+                            pl_items_resp = pl_items_req.execute()
+                            for item in pl_items_resp.get('items', []):
+                                existing_videos.add(item['snippet']['resourceId']['videoId'])
+                            pl_items_req = self.youtube.playlistItems().list_next(pl_items_req, pl_items_resp)
+                    else:
+                        self.api_tracker.track_request('youtube', 'create_playlist', cost=50)
+                        playlist_response = self.youtube.playlists().insert(
+                            part='snippet,status',
+                            body={
+                                'snippet': {
+                                    'title': resolved_playlist_name,
+                                    'description': 'Created by S2Y CLI'
+                                },
+                                'status': {
+                                    'privacyStatus': 'private'
+                                }
+                            }
+                        ).execute()
+                        yt_playlist_id = playlist_response['id']
+                        self.console.print(f"[green]✓ Created new playlist![/green]")
+                    
+                    # Filter out videos already in playlist
+                    videos_to_add = [m for m in matched_tracks if m['video_id'] not in existing_videos]
+                    
+                    if not videos_to_add:
+                        self.console.print("[green]✓ All tracks are already in the playlist![/green]")
+                    else:
+                        self.console.print(f"[cyan]Adding {len(videos_to_add)} missing tracks to YouTube...[/cyan]")
+                        with Progress() as upload_progress:
+                            upload_task = upload_progress.add_task("[cyan]Adding to YouTube...", total=len(videos_to_add))
+                            
+                            for match in videos_to_add:
+                                try:
+                                    self.api_tracker.track_request('youtube', 'add_to_playlist', cost=50)
+                                    self.youtube.playlistItems().insert(
+                                        part='snippet',
+                                        body={
+                                            'snippet': {
+                                                'playlistId': yt_playlist_id,
+                                                'resourceId': {
+                                                    'kind': 'youtube#video',
+                                                    'videoId': match['video_id']
+                                                }
                                             }
                                         }
-                                    }
-                                ).execute()
-                                time.sleep(0.5)
-                            except Exception as add_err:
-                                error_msg = str(add_err)
-                                if 'quota' in error_msg.lower():
-                                    self.console.print(f"\n[red]⚠️  YouTube API Quote Exceeded![/red]")
-                                    self.console.print(f"[yellow]Stopped adding tracks. The playlist '{resolved_playlist_name}' was saved with the {upload_progress.tasks[0].completed} tracks added so far.[/yellow]")
-                                    self.console.print("[yellow]Your quota resets at midnight Pacific Time (PT).[/yellow]")
-                                    break
-                                else:
-                                    self.console.print(f"[red]Failed to add a track: {add_err}[/red]")
-                            upload_progress.update(upload_task, advance=1)
-                            
-                    self.console.print("\n[green]✓ Successfully finished YouTube upload process![/green]")
+                                    ).execute()
+                                    time.sleep(0.5)
+                                except Exception as add_err:
+                                    error_msg = str(add_err)
+                                    if 'quota' in error_msg.lower():
+                                        self.console.print(f"\n[red]⚠️  YouTube API Quote Exceeded![/red]")
+                                        self.console.print(f"[yellow]Stopped adding tracks. The playlist '{resolved_playlist_name}' was saved with the {upload_progress.tasks[0].completed} tracks added so far.[/yellow]")
+                                        self.console.print("[yellow]Your quota resets at midnight Pacific Time (PT).[/yellow]")
+                                        break
+                                    else:
+                                        self.console.print(f"[red]Failed to add a track: {add_err}[/red]")
+                                upload_progress.update(upload_task, advance=1)
+                                
+                        self.console.print("\n[green]✓ Successfully finished YouTube upload process![/green]")
                 except Exception as yt_err:
                     error_msg = str(yt_err)
                     if 'quota' in error_msg.lower():
                         self.console.print(f"\n[red]⚠️  YouTube API Quote Exceeded while trying to create the playlist![/red]")
                         self.console.print("[yellow]Your quota resets at midnight Pacific Time (PT).[/yellow]")
                     else:
-                        self.console.print(f"[red]Failed to create YouTube playlist: {yt_err}[/red]")
+                        self.console.print(f"[red]Failed to interact with YouTube playlist: {yt_err}[/red]")
             
             # Update database
             if hasattr(self.db, 'complete_transfer'):
